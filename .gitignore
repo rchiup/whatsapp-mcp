@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+.wrangler/
+node_modules/
+*.sqlite*
+*.db*
+*.log
+upstream/
