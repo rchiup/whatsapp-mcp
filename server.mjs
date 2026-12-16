@@ -88,11 +88,21 @@ function capture(list){
   console.log('WA capture counts',received,accepted,missingBody);
   while(messages.size>MAX)messages.delete(messages.keys().next().value);
 }
+let conflicts=0,stopping=false,refreshState=true;
+process.once('SIGTERM',()=>{
+ stopping=true;clearTimeout(retry);
+ try{sock?.end(new Error('Instance retiring'))}catch{}
+ setTimeout(()=>process.exit(0),1500);
+});
 async function connect(){
- if(!enabled||starting)return;
+ if(!enabled||starting||stopping)return;
  starting=true;
  try{
-  if(!storage)storage=await openStorage();
+  if(refreshState||!storage){
+   const previous=storage;
+   storage=await openStorage();refreshState=false;
+   if(previous)previous.close().catch(()=>{});
+  }
   const {state,saveCreds}=storage;
   status='connecting';
   const {version}=await fetchLatestBaileysVersion();
@@ -103,11 +113,12 @@ async function connect(){
   stats.pendingDone=false;
   active.ev.on('connection.update',u=>{if(active===sock&&u.receivedPendingNotifications)stats.pendingDone=true});
   active.ev.on('messaging-history.set',()=>{stats.historyBatches++});
-  sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{status='storage-error';qr=null; sock.end(new Error('Credential persistence failed'));})});
+  sock.ev.on('creds.update',()=>{if(active!==sock||stopping)return;saveCreds().catch(()=>{status='storage-error';qr=null; active.end(new Error('Credential persistence failed'));})});
   sock.ev.on('messages.upsert',({messages:list,type})=>{capture(list);if(type==='notify')requestEarlier(active,list)});
   sock.ev.on('messaging-history.set',({messages:list=[]})=>{capture(list.slice().sort((a,b)=>Number(a.messageTimestamp)-Number(b.messageTimestamp)).slice(-MAX))});
   sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
   sock.ev.on('connection.update',u=>{
+   if(active!==sock||stopping)return;
    if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
    if(u.connection==='open'){
     // Some sessions never receive the offline completion marker.
@@ -117,7 +128,12 @@ async function connect(){
      }
     },35000).unref();
     qr=null;status='connected';console.log('WhatsApp connected')}
-   if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');if(code!==DisconnectReason.loggedOut){clearTimeout(retry);retry=setTimeout(connect,15000)}}
+   if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');clearTimeout(retry);sock=null;
+    if(code===440){
+     // A competing instance already owns this session. Let the rollout drain.
+     conflicts++;refreshState=true;
+     if(conflicts<=2)retry=setTimeout(connect,120000*conflicts+Math.floor(Math.random()*30000));
+    }else if(code!==DisconnectReason.loggedOut)retry=setTimeout(connect,15000);}
   });
  }catch(e){status='error';console.error('WhatsApp startup failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'')?e.code:'connection-init-error');clearTimeout(retry);retry=setTimeout(connect,30000)}finally{starting=false}
 }
@@ -154,5 +170,5 @@ app.post('/mcp',(req,res,next)=>{
 });
 app.get('/mcp',mcpAuth,(req,res)=>res.status(405).end());
 app.delete('/mcp',mcpAuth,(req,res)=>res.status(405).end());
-app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage().then(v=>{storage=v; status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true')connect();}).catch(e=>{status='storage-error'; console.error('Encrypted storage probe failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'') ? e.code : 'storage-init-error');});}});
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage().then(v=>{storage=v; status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true'){status='waiting-for-handoff';retry=setTimeout(connect,45000);}}).catch(e=>{status='storage-error'; console.error('Encrypted storage probe failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'') ? e.code : 'storage-init-error');});}});
 
