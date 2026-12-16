@@ -5,7 +5,8 @@ import { openStorage } from './storage.mjs';
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 const app=express();
@@ -72,10 +73,29 @@ app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/',authorized,async(req,res)=>{
  res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>Los mensajes recientes se mantienen en memoria; la sesión se guarda cifrada en PostgreSQL.</p>');
 });
-app.post('/mcp',mcpAuth,async(req,res)=>{
- const server=new McpServer({name:'private-whatsapp',version:'0.1.0'});
- server.registerTool('status',{description:'Connection status and cached message count',inputSchema:{}},async()=>({content:[{type:'text',text:JSON.stringify({status,count:messages.size,persistent:!!storage})}]}));
- server.registerTool('search_messages',{description:'Search locally cached WhatsApp messages, read only',inputSchema:{query:z.string().min(1).max(200),limit:z.number().int().min(1).max(30).default(10)}},async({query,limit})=>({content:[{type:'text',text:JSON.stringify([...messages.values()].filter(m=>(m.text+' '+m.name+' '+m.chat).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.timestamp-a.timestamp).slice(0,limit))}]}));
+app.post('/mcp',(req,res,next)=>{
+ if(!req.get('authorization'))return next();
+ return mcpAuth(req,res,()=>{res.locals.granted=true;next()});
+},async(req,res)=>{
+ const server=new Server({name:'private-whatsapp',version:'0.1.1'},{capabilities:{tools:{}}});
+ const securitySchemes=[{type:'oauth2',scopes:['whatsapp.read']}];
+ const policy={securitySchemes,_meta:{securitySchemes},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
+ server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:[
+  {...policy,name:'status',description:'Check WhatsApp connection and cached message count',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+  {...policy,name:'search_messages',description:'Read recent WhatsApp messages. Omit query for latest messages.',inputSchema:{type:'object',properties:{query:{type:'string',maxLength:200},limit:{type:'integer',minimum:1,maximum:30,default:10}},additionalProperties:false}}
+ ]}));
+ server.setRequestHandler(CallToolRequestSchema,async({params})=>{
+  if(res.locals.granted!==true){
+   return {isError:true,content:[{type:'text',text:'Conecta WhatsApp para autorizar la lectura.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="https://rchiup-whatsapp-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="whatsapp.read", error="invalid_token", error_description="Sign in to read WhatsApp"']}};
+  }
+  const result=value=>({content:[{type:'text',text:JSON.stringify(value)}]});
+  if(params.name==='status')return result({status,count:messages.size,persistent:!!storage});
+  if(params.name!=='search_messages')throw new Error('Unknown tool');
+  const parsed=z.object({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(30).default(10)}).strict().safeParse(params.arguments??{});
+  if(!parsed.success)return {isError:true,content:[{type:'text',text:'Invalid search parameters'}]};
+  const {query,limit}=parsed.data;
+  return result([...messages.values()].filter(m=>(m.text+' '+m.name+' '+m.chat).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.timestamp-a.timestamp).slice(0,limit));
+ });
  const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
  res.on('close',()=>{transport.close().catch(()=>{});server.close().catch(()=>{})});
  try{await server.connect(transport);await transport.handleRequest(req,res,req.body)}catch{if(!res.headersSent)res.status(500).json({error:'MCP error'})}
