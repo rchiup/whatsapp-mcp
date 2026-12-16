@@ -16,7 +16,11 @@ app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
 const mcpAuth=installOAuth(app,secret,()=>storage?.oauth);
-const logger=pino({level:'silent'});
+const stats={frames:0,offline:0,pendingDone:false,historyBatches:0,errors:0,queueErrors:0,parseErrors:0};
+const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
+ if(level>=50)stats.errors++;
+ if(args[0]==='offline node processing failed')stats.queueErrors++;
+}}});
 // Baileys 6.7.21 may reject an internal message retry with HTTP 400.
 // Do not let that recoverable, background-only rejection crash OAuth.
 // All unexpected rejections retain Node's default fail-fast behavior.
@@ -34,6 +38,23 @@ process.on('unhandledRejection',error=>{
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
 const MAX=3000;
+const historyChats=new Set();
+stats.historyRequests=0;stats.historyFailures=0;
+let nextRequest=0;
+function requestEarlier(active,list){
+ for(const m of list){
+  const jid=m.key?.remoteJid,ts=Number(m.messageTimestamp);
+  if(!jid||!/@(s\.whatsapp\.net|lid|g\.us)$/.test(jid)||!ts||!messages.has(jid+':'+m.key.id)||historyChats.has(jid)||historyChats.size>=10)continue;
+  historyChats.add(jid);
+  const key={remoteJid:jid,id:m.key.id,fromMe:!!m.key.fromMe};
+  const when=Math.max(Date.now()+3000,nextRequest);nextRequest=when+15000;
+  setTimeout(async()=>{
+   if(active!==sock||status!=='connected'){historyChats.delete(jid);return}
+   stats.historyRequests++;
+   try{await active.fetchMessageHistory(50,key,ts*1000)}catch{stats.historyFailures++}
+  },when-Date.now()).unref();
+ }
+}
 function authorized(req,res,next){
   const value=req.get('authorization')||'';
   const a=Buffer.from(value),b=Buffer.from('Bearer '+secret),c=Buffer.from('Basic '+Buffer.from('owner:'+secret).toString('base64'));
@@ -44,10 +65,10 @@ function authorized(req,res,next){
 function save(m){
   const jid=m.key?.remoteJid,id=m.key?.id;
   if(!jid||!id||jid==='status@broadcast')return;
-  if(m.message?.viewOnceMessage||m.message?.viewOnceMessageV2||m.message?.viewOnceMessageV2Extension)return;
+  if(m.message?.ephemeralMessage||m.message?.messageContextInfo?.expiration||m.message?.viewOnceMessage||m.message?.viewOnceMessageV2||m.message?.viewOnceMessageV2Extension)return;
   const body=normalizeMessageContent(m.message);
   const content=body?.conversation||body?.extendedTextMessage?.text||body?.imageMessage?.caption||body?.videoMessage?.caption||body?.documentMessage?.caption;
-  if(typeof content!=='string')return;
+  if(typeof content!=='string'||body?.extendedTextMessage?.contextInfo?.expiration)return;
   messages.set(jid+':'+id,{chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:Number(m.messageTimestamp||messages.get(jid+':'+id)?.timestamp||Math.floor(Date.now()/1000)),fromMe:!!m.key.fromMe});
   return trimCache();
 }
@@ -60,7 +81,7 @@ function capture(list){
   for(const m of list){
     received++;
     if(!m?.message){missingBody++;continue}
-    try{if(save(m))accepted++}catch{}
+    try{if(save(m))accepted++}catch{stats.parseErrors++}
   }
   console.log('WA capture counts',received,accepted,missingBody);
   while(messages.size>MAX)messages.delete(messages.keys().next().value);
@@ -74,9 +95,14 @@ async function connect(){
   status='connecting';
   const {version}=await fetchLatestBaileysVersion();
   console.log('WhatsApp protocol version:',version.join('.'));
-  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
+  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:true,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
+  const active=sock;
+  active.ws.on('CB:message',node=>{if(active===sock){stats.frames++;if(node.attrs?.offline)stats.offline++}});
+  stats.pendingDone=false;
+  active.ev.on('connection.update',u=>{if(active===sock&&u.receivedPendingNotifications)stats.pendingDone=true});
+  active.ev.on('messaging-history.set',()=>{stats.historyBatches++});
   sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{status='storage-error';qr=null; sock.end(new Error('Credential persistence failed'));})});
-  sock.ev.on('messages.upsert',({messages:list})=>{capture(list)});
+  sock.ev.on('messages.upsert',({messages:list,type})=>{capture(list);if(type==='notify')requestEarlier(active,list)});
   sock.ev.on('messaging-history.set',({messages:list=[]})=>{capture(list.slice().sort((a,b)=>Number(a.messageTimestamp)-Number(b.messageTimestamp)).slice(-MAX))});
   sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
   sock.ev.on('connection.update',u=>{
@@ -106,7 +132,7 @@ app.post('/mcp',(req,res,next)=>{
    return {isError:true,content:[{type:'text',text:'Conecta WhatsApp para autorizar la lectura.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="https://rchiup-whatsapp-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="whatsapp.read", error="invalid_token", error_description="Sign in to read WhatsApp"']}};
   }
   const result=value=>({content:[{type:'text',text:JSON.stringify(value)}]});
-  if(params.name==='status')return result({status,count:messages.size,received,accepted,missingBody,persistent:!!storage});
+  if(params.name==='status')return result({status,count:messages.size,received,accepted,missingBody,...stats,buffering:sock?.ev.isBuffering?.(),persistent:!!storage});
   if(params.name!=='search_messages')throw new Error('Unknown tool');
   const parsed=z.object({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(30).default(10)}).strict().safeParse(params.arguments??{});
   if(!parsed.success)return {isError:true,content:[{type:'text',text:'Invalid search parameters'}]};
