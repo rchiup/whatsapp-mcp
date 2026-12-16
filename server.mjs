@@ -14,7 +14,7 @@ app.use(express.json({limit:'64kb'}));
 app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
-const mcpAuth=installOAuth(app,secret);
+const mcpAuth=installOAuth(app,secret,()=>storage?.oauth);
 const logger=pino({level:'silent'});
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
