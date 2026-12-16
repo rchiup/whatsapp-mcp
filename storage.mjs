@@ -16,7 +16,7 @@ export async function openStorage(){
   c.setAAD(Buffer.from(id));c.setAuthTag(buf.subarray(-16));
   return JSON.parse(Buffer.concat([c.update(buf.subarray(12,-16)),c.final()]).toString('utf8'),BufferJSON.reviver);
  }
- await pool.query('CREATE TABLE IF NOT EXISTS wa_mcp_state (id text PRIMARY KEY, payload bytea NOT NULL)');
+ await pool.query('SELECT id FROM public.wa_mcp_state LIMIT 0');
  async function get(id){const r=await pool.query('SELECT payload FROM wa_mcp_state WHERE id=$1',[id]);return r.rowCount?decrypt(r.rows[0].payload,id):null;}
  async function put(client,id,value){if(value==null)await client.query('DELETE FROM wa_mcp_state WHERE id=$1',[id]);else await client.query('INSERT INTO wa_mcp_state(id,payload) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET payload=EXCLUDED.payload',[id,encrypt(value,id)]);}
  const probe='probe:'+randomBytes(16).toString('hex');
