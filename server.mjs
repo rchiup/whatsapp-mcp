@@ -2,7 +2,7 @@ import express from 'express';
 import { installOAuth } from './oauth.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { openStorage } from './storage.mjs';
-import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -23,20 +23,6 @@ const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
  if(args[1]==='error in handling message')stats.handlerErrors++;
  if(args[0]==='offline node processing failed')stats.queueErrors++;
 }}});
-// Baileys 6.7.21 may reject an internal message retry with HTTP 400.
-// Do not let that recoverable, background-only rejection crash OAuth.
-// All unexpected rejections retain Node's default fail-fast behavior.
-let lastRetryWarning=0;
-process.on('unhandledRejection',error=>{
- const trace=String(error?.stack||'');
- if(error?.isBoom===true&&error?.data===400&&error?.message==='bad-request'&&
-    trace.includes('@whiskeysockets/baileys/lib/Socket/messages-recv.js')&&
-    trace.includes('sendRetryRequest')&&trace.includes('sendPeerDataOperationMessage')&&trace.includes('assertSessions')){
-  if(Date.now()-lastRetryWarning>60000){console.warn('WhatsApp internal message retry rejected (400); connection retained');lastRetryWarning=Date.now();}
-  return;
- }
- throw error;
-});
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
 const MAX=3000;
@@ -88,7 +74,7 @@ function capture(list){
   console.log('WA capture counts',received,accepted,missingBody);
   while(messages.size>MAX)messages.delete(messages.keys().next().value);
 }
-let conflicts=0,stopping=false,refreshState=true;
+let conflicts=0,stopping=false;
 process.once('SIGTERM',()=>{
  stopping=true;clearTimeout(retry);
  try{sock?.end(new Error('Instance retiring'))}catch{}
@@ -98,22 +84,33 @@ async function connect(){
  if(!enabled||starting||stopping)return;
  starting=true;
  try{
-  if(refreshState||!storage){
-   const previous=storage;
-   storage=await openStorage();refreshState=false;
-   if(previous)previous.close().catch(()=>{});
+  if(!storage)storage=await openStorage();
+  const started=Date.now();
+  if(!await storage.claim()){
+   status='standby';retry=setTimeout(connect,15000);return;
   }
+  await storage.reload();
+  if(stopping||Date.now()-started>30000)throw Error('Lease expired');
   const {state,saveCreds}=storage;
   status='connecting';
-  const {version}=await fetchLatestBaileysVersion();
-  console.log('WhatsApp protocol version:',version.join('.'));
-  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
+  sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
   const active=sock;
+  let validUntil=started+65000,renewing=false;
+  const watchdog=setInterval(async()=>{
+   if(stopping||active!==sock){clearInterval(watchdog);return}
+   const now=Date.now();
+   if(now>=validUntil){clearInterval(watchdog);active.end(new Error('Lease timeout'));return}
+   if(renewing||validUntil-now>45000)return;
+   renewing=true;
+   try{if(await storage.claim())validUntil=now+65000;else validUntil=0}
+   catch{stats.errors++}finally{renewing=false}
+  },5000);
+  watchdog.unref();
   active.ws.on('CB:message',node=>{if(active===sock){stats.frames++;if(node.attrs?.offline)stats.offline++}});
   stats.pendingDone=false;
   active.ev.on('connection.update',u=>{if(active===sock&&u.receivedPendingNotifications)stats.pendingDone=true});
   active.ev.on('messaging-history.set',()=>{stats.historyBatches++});
-  sock.ev.on('creds.update',()=>{if(active!==sock||stopping)return;saveCreds().catch(()=>{status='storage-error';qr=null; active.end(new Error('Credential persistence failed'));})});
+  sock.ev.on('creds.update',()=>{if(active!==sock||stopping||Date.now()>=validUntil)return;saveCreds().catch(()=>{status='storage-error';qr=null; active.end(new Error('Credential persistence failed'));})});
   sock.ev.on('messages.upsert',({messages:list,type})=>{capture(list);if(type==='notify')requestEarlier(active,list)});
   sock.ev.on('messaging-history.set',({messages:list=[]})=>{capture(list.slice().sort((a,b)=>Number(a.messageTimestamp)-Number(b.messageTimestamp)).slice(-MAX))});
   sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
@@ -121,17 +118,11 @@ async function connect(){
    if(active!==sock||stopping)return;
    if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
    if(u.connection==='open'){
-    // Some sessions never receive the offline completion marker.
-    setTimeout(()=>{
-     if(active===sock&&status==='connected'&&!stats.pendingDone&&active.ev.isBuffering()){
-      try{active.ev.flush();stats.flushes++}catch{stats.errors++}
-     }
-    },35000).unref();
     qr=null;status='connected';console.log('WhatsApp connected')}
    if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');clearTimeout(retry);sock=null;
     if(code===440){
      // A competing instance already owns this session. Let the rollout drain.
-     conflicts++;refreshState=true;
+     conflicts++;
      if(conflicts<=2)retry=setTimeout(connect,120000*conflicts+Math.floor(Math.random()*30000));
     }else if(code!==DisconnectReason.loggedOut)retry=setTimeout(connect,15000);}
   });
