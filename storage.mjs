@@ -41,6 +41,7 @@ export async function openStorage(){
    }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
   }
  };
+ pool.on('error',()=>console.warn('Storage idle connection error'));
  const creds=(await get('creds'))||initAuthCreds();
  return {oauth,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
 }
