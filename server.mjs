@@ -1,0 +1,68 @@
+import express from 'express';
+import { timingSafeEqual } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+const app=express();
+app.disable('x-powered-by');
+app.use(express.json({limit:'64kb'}));
+app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
+const secret=process.env.OWNER_PASSWORD || '';
+const enabled=secret.length>=24;
+const logger=pino({level:'silent'});
+let qr=null, status='disabled', sock, retry, starting=false;
+const messages=new Map();
+const MAX=3000;
+function authorized(req,res,next){
+  const value=req.get('authorization')||'';
+  const a=Buffer.from(value),b=Buffer.from('Bearer '+secret),c=Buffer.from('Basic '+Buffer.from('owner:'+secret).toString('base64'));
+  if(enabled&&((a.length===b.length&&timingSafeEqual(a,b))||(a.length===c.length&&timingSafeEqual(a,c))))return next();
+  res.set('WWW-Authenticate','Basic realm="Private WhatsApp"');
+  return res.status(401).json({error:'Unauthorized'});
+}
+function save(m){
+  const jid=m.key?.remoteJid,id=m.key?.id;
+  if(!jid||!id||jid==='status@broadcast')return;
+  const content=m.message?.conversation||m.message?.extendedTextMessage?.text||m.message?.imageMessage?.caption||m.message?.videoMessage?.caption;
+  if(typeof content!=='string')return;
+  messages.set(jid+':'+id,{chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:Number(m.messageTimestamp||0),fromMe:!!m.key.fromMe});
+  while(messages.size>MAX)messages.delete(messages.keys().next().value);
+}
+async function connect(){
+ if(!enabled||starting)return;
+ starting=true;
+ try{
+  await mkdir('/tmp/wa-auth',{recursive:true,mode:0o700});
+  const {state,saveCreds}=await useMultiFileAuthState('/tmp/wa-auth');
+  status='connecting';
+  sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:['Private MCP','Chrome','1.0']});
+  sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{})});
+  sock.ev.on('messages.upsert',({messages:list})=>{for(const m of list)save(m)});
+  sock.ev.on('messaging-history.set',({messages:list=[]})=>{for(const m of list.slice(-MAX))save(m)});
+  sock.ev.on('connection.update',u=>{
+   if(u.qr){qr=u.qr;status='pairing'}
+   if(u.connection==='open'){qr=null;status='connected'}
+   if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;if(code!==DisconnectReason.loggedOut){clearTimeout(retry);retry=setTimeout(connect,5000)}}
+  });
+ }catch{status='error';clearTimeout(retry);retry=setTimeout(connect,10000)}finally{starting=false}
+}
+app.get('/health',(req,res)=>res.json({ok:true}));
+app.get('/',authorized,async(req,res)=>{
+ res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>Sesión temporal; no vincular datos reales hasta configurar persistencia.</p>');
+});
+app.post('/mcp',authorized,async(req,res)=>{
+ const server=new McpServer({name:'private-whatsapp',version:'0.1.0'});
+ server.registerTool('status',{description:'Connection status and cached message count',inputSchema:{}},async()=>({content:[{type:'text',text:JSON.stringify({status,count:messages.size,persistent:false})}]}));
+ server.registerTool('search_messages',{description:'Search locally cached WhatsApp messages, read only',inputSchema:{query:z.string().min(1).max(200),limit:z.number().int().min(1).max(30).default(10)}},async({query,limit})=>({content:[{type:'text',text:JSON.stringify([...messages.values()].filter(m=>(m.text+' '+m.name+' '+m.chat).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.timestamp-a.timestamp).slice(0,limit))}]}));
+ const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
+ res.on('close',()=>{transport.close().catch(()=>{});server.close().catch(()=>{})});
+ try{await server.connect(transport);await transport.handleRequest(req,res,req.body)}catch{if(!res.headersSent)res.status(500).json({error:'MCP error'})}
+});
+app.get('/mcp',authorized,(req,res)=>res.status(405).end());
+app.delete('/mcp',authorized,(req,res)=>res.status(405).end());
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening; pairing disabled until persistent storage is configured');});
+ // Deliberately do not initiate WhatsApp pairing until durable encrypted storage is implemented.
