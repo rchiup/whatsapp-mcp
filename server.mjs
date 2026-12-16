@@ -16,6 +16,20 @@ const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
 const mcpAuth=installOAuth(app,secret,()=>storage?.oauth);
 const logger=pino({level:'silent'});
+// Baileys 6.7.21 may reject an internal message retry with HTTP 400.
+// Do not let that recoverable, background-only rejection crash OAuth.
+// All unexpected rejections retain Node's default fail-fast behavior.
+let lastRetryWarning=0;
+process.on('unhandledRejection',error=>{
+ const trace=String(error?.stack||'');
+ if(error?.isBoom===true&&error?.data===400&&error?.message==='bad-request'&&
+    trace.includes('@whiskeysockets/baileys/lib/Socket/messages-recv.js')&&
+    trace.includes('sendRetryRequest')&&trace.includes('sendPeerDataOperationMessage')&&trace.includes('assertSessions')){
+  if(Date.now()-lastRetryWarning>60000){console.warn('WhatsApp internal message retry rejected (400); connection retained');lastRetryWarning=Date.now();}
+  return;
+ }
+ throw error;
+});
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
 const MAX=3000;
