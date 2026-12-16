@@ -1,7 +1,7 @@
 import express from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import { openStorage } from './storage.mjs';
-import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -39,16 +39,18 @@ async function connect(){
   if(!storage)storage=await openStorage();
   const {state,saveCreds}=storage;
   status='connecting';
-  sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:['Private MCP','Chrome','1.0']});
+  const {version}=await fetchLatestBaileysVersion();
+  console.log('WhatsApp protocol version:',version.join('.'));
+  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
   sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{status='storage-error';qr=null; sock.end(new Error('Credential persistence failed'));})});
   sock.ev.on('messages.upsert',({messages:list})=>{for(const m of list)save(m)});
   sock.ev.on('messaging-history.set',({messages:list=[]})=>{for(const m of list.slice(-MAX))save(m)});
   sock.ev.on('connection.update',u=>{
-   if(u.qr){qr=u.qr;status='pairing'}
-   if(u.connection==='open'){qr=null;status='connected'}
-   if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;if(code!==DisconnectReason.loggedOut){clearTimeout(retry);retry=setTimeout(connect,5000)}}
+   if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
+   if(u.connection==='open'){qr=null;status='connected';console.log('WhatsApp connected')}
+   if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');if(code!==DisconnectReason.loggedOut){clearTimeout(retry);retry=setTimeout(connect,15000)}}
   });
- }catch{status='error';clearTimeout(retry);retry=setTimeout(connect,10000)}finally{starting=false}
+ }catch(e){status='error';console.error('WhatsApp startup failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'')?e.code:'connection-init-error');clearTimeout(retry);retry=setTimeout(connect,30000)}finally{starting=false}
 }
 app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/',authorized,async(req,res)=>{
