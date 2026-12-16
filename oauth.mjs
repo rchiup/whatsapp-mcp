@@ -38,9 +38,10 @@ export function installOAuth(app,secret,getStore){
   if(Date.now()-requestWindow>5*minute){requestWindow=Date.now();requests=0}
   if(++requests>200)return r.status(429).send('Too many requests');
   const b=q.query,c=await read('client',b.client_id);
-  if(!c||!c.uris.includes(b.redirect_uri)||b.response_type!=='code'||b.code_challenge_method!=='S256'||typeof b.code_challenge!=='string'||! /^[A-Za-z0-9_-]{43}$/.test(b.code_challenge)||(b.resource&&b.resource!==resource)||(b.scope&&b.scope!==scope)||typeof b.state!=='string'||!b.state||b.state.length>2048)return r.status(400).send('Invalid authorization request');
+  if(!c||!validRedirect(b.redirect_uri)||!c.uris.includes(b.redirect_uri)||b.response_type!=='code'||b.code_challenge_method!=='S256'||typeof b.code_challenge!=='string'||! /^[A-Za-z0-9_-]{43}$/.test(b.code_challenge)||(b.resource&&b.resource!==resource)||(b.scope&&b.scope!==scope)||typeof b.state!=='string'||!b.state||b.state.length>2048)return r.status(400).send('Invalid authorization request');
   const nonce=token(5*minute);await write('pending',nonce,{client:b.client_id,uri:b.redirect_uri,challenge:b.code_challenge,state:b.state});
-  r.set('Content-Security-Policy',"default-src 'none'; form-action 'self'; frame-ancestors 'none'").type('html').send('<meta charset="utf-8"><title>Autorizar WhatsApp</title><h1>Autorizar acceso de lectura a WhatsApp</h1><p>ChatGPT podrá consultar tus mensajes recientes. No podrá enviar mensajes.</p><form method="POST" action="/oauth/authorize"><input type="hidden" name="nonce" value="'+nonce+'"><label>Contraseña privada <input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar</button></form>');
+  console.log('OAuth consent form served');
+  r.set('Referrer-Policy','no-referrer').set('Content-Security-Policy',"default-src 'none'; form-action 'self' "+b.redirect_uri+"; frame-ancestors 'none'").type('html').send('<meta charset="utf-8"><title>Autorizar WhatsApp</title><h1>Autorizar acceso de lectura a WhatsApp</h1><p>ChatGPT podrá consultar tus mensajes recientes. No podrá enviar mensajes.</p><form method="POST" action="/oauth/authorize"><input type="hidden" name="nonce" value="'+nonce+'"><label>Contraseña privada <input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar</button></form>');
  }));
  app.post('/oauth/authorize',form,route(async(q,r)=>{
   if(Date.now()-passwordWindow>5*minute){passwordWindow=Date.now();failedPasswords=0}
@@ -49,7 +50,7 @@ export function installOAuth(app,secret,getStore){
   if(!p||typeof q.body?.password!=='string'||!eq(q.body.password,secret)){failedPasswords++;return r.status(403).send('Autorización rechazada. Reinicia la conexión desde ChatGPT.')}
   failedPasswords=0;
   const code=token(minute);await write('code',code,p);
-  const u=new URL(p.uri);u.searchParams.set('code',code);u.searchParams.set('state',p.state);u.searchParams.set('iss',origin);r.redirect(303,u.toString());
+  const u=new URL(p.uri);u.searchParams.set('code',code);u.searchParams.set('state',p.state);u.searchParams.set('iss',origin);console.log('OAuth consent granted');r.set('Referrer-Policy','no-referrer').redirect(303,u.toString());
  }));
  app.post('/oauth/token',form,route(async(q,r)=>{
   const b=q.body||{};let id=b.client_id,cs=b.client_secret;const h=q.get('authorization')||'';
