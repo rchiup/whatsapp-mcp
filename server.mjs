@@ -16,9 +16,11 @@ app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
 const mcpAuth=installOAuth(app,secret,()=>storage?.oauth);
-const stats={frames:0,offline:0,pendingDone:false,historyBatches:0,errors:0,queueErrors:0,parseErrors:0};
+const stats={frames:0,decryptErrors:0,handlerErrors:0,flushes:0,offline:0,pendingDone:false,historyBatches:0,errors:0,queueErrors:0,parseErrors:0};
 const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
  if(level>=50)stats.errors++;
+ if(args[1]==='failed to decrypt message')stats.decryptErrors++;
+ if(args[1]==='error in handling message')stats.handlerErrors++;
  if(args[0]==='offline node processing failed')stats.queueErrors++;
 }}});
 // Baileys 6.7.21 may reject an internal message retry with HTTP 400.
@@ -107,7 +109,14 @@ async function connect(){
   sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
   sock.ev.on('connection.update',u=>{
    if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
-   if(u.connection==='open'){qr=null;status='connected';console.log('WhatsApp connected')}
+   if(u.connection==='open'){
+    // Some sessions never receive the offline completion marker.
+    setTimeout(()=>{
+     if(active===sock&&status==='connected'&&!stats.pendingDone&&active.ev.isBuffering()){
+      try{active.ev.flush();stats.flushes++}catch{stats.errors++}
+     }
+    },35000).unref();
+    qr=null;status='connected';console.log('WhatsApp connected')}
    if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');if(code!==DisconnectReason.loggedOut){clearTimeout(retry);retry=setTimeout(connect,15000)}}
   });
  }catch(e){status='error';console.error('WhatsApp startup failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'')?e.code:'connection-init-error');clearTimeout(retry);retry=setTimeout(connect,30000)}finally{starting=false}
