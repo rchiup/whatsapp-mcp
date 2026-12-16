@@ -95,7 +95,7 @@ async function connect(){
   status='connecting';
   const {version}=await fetchLatestBaileysVersion();
   console.log('WhatsApp protocol version:',version.join('.'));
-  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:true,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
+  sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
   const active=sock;
   active.ws.on('CB:message',node=>{if(active===sock){stats.frames++;if(node.attrs?.offline)stats.offline++}});
   stats.pendingDone=false;
