@@ -1,0 +1,17 @@
+{
+  "name": "private-whatsapp-mcp",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "6.7.21",
+    "@modelcontextprotocol/sdk": "1.17.5",
+    "express": "4.21.2",
+    "pino": "9.6.0",
+    "qrcode": "1.5.4",
+    "zod": "3.25.76"
+  }
+}
