@@ -2,7 +2,7 @@ import express from 'express';
 import { installOAuth } from './oauth.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { openStorage } from './storage.mjs';
-import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -44,9 +44,25 @@ function authorized(req,res,next){
 function save(m){
   const jid=m.key?.remoteJid,id=m.key?.id;
   if(!jid||!id||jid==='status@broadcast')return;
-  const content=m.message?.conversation||m.message?.extendedTextMessage?.text||m.message?.imageMessage?.caption||m.message?.videoMessage?.caption;
+  if(m.message?.viewOnceMessage||m.message?.viewOnceMessageV2||m.message?.viewOnceMessageV2Extension)return;
+  const body=normalizeMessageContent(m.message);
+  const content=body?.conversation||body?.extendedTextMessage?.text||body?.imageMessage?.caption||body?.videoMessage?.caption||body?.documentMessage?.caption;
   if(typeof content!=='string')return;
-  messages.set(jid+':'+id,{chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:Number(m.messageTimestamp||0),fromMe:!!m.key.fromMe});
+  messages.set(jid+':'+id,{chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:Number(m.messageTimestamp||messages.get(jid+':'+id)?.timestamp||Math.floor(Date.now()/1000)),fromMe:!!m.key.fromMe});
+  return trimCache();
+}
+function trimCache(){
+  while(messages.size>MAX)messages.delete(messages.keys().next().value);
+  return true;
+}
+let received=0,accepted=0,missingBody=0;
+function capture(list){
+  for(const m of list){
+    received++;
+    if(!m?.message){missingBody++;continue}
+    try{if(save(m))accepted++}catch{}
+  }
+  console.log('WA capture counts',received,accepted,missingBody);
   while(messages.size>MAX)messages.delete(messages.keys().next().value);
 }
 async function connect(){
@@ -60,8 +76,9 @@ async function connect(){
   console.log('WhatsApp protocol version:',version.join('.'));
   sock=makeWASocket({version,auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
   sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{status='storage-error';qr=null; sock.end(new Error('Credential persistence failed'));})});
-  sock.ev.on('messages.upsert',({messages:list})=>{for(const m of list)save(m)});
-  sock.ev.on('messaging-history.set',({messages:list=[]})=>{for(const m of list.slice(-MAX))save(m)});
+  sock.ev.on('messages.upsert',({messages:list})=>{capture(list)});
+  sock.ev.on('messaging-history.set',({messages:list=[]})=>{capture(list.slice().sort((a,b)=>Number(a.messageTimestamp)-Number(b.messageTimestamp)).slice(-MAX))});
+  sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
   sock.ev.on('connection.update',u=>{
    if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
    if(u.connection==='open'){qr=null;status='connected';console.log('WhatsApp connected')}
@@ -89,7 +106,7 @@ app.post('/mcp',(req,res,next)=>{
    return {isError:true,content:[{type:'text',text:'Conecta WhatsApp para autorizar la lectura.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="https://rchiup-whatsapp-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="whatsapp.read", error="invalid_token", error_description="Sign in to read WhatsApp"']}};
   }
   const result=value=>({content:[{type:'text',text:JSON.stringify(value)}]});
-  if(params.name==='status')return result({status,count:messages.size,persistent:!!storage});
+  if(params.name==='status')return result({status,count:messages.size,received,accepted,missingBody,persistent:!!storage});
   if(params.name!=='search_messages')throw new Error('Unknown tool');
   const parsed=z.object({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(30).default(10)}).strict().safeParse(params.arguments??{});
   if(!parsed.success)return {isError:true,content:[{type:'text',text:'Invalid search parameters'}]};
