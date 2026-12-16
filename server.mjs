@@ -64,5 +64,5 @@ app.post('/mcp',authorized,async(req,res)=>{
 });
 app.get('/mcp',authorized,(req,res)=>res.status(405).end());
 app.delete('/mcp',authorized,(req,res)=>res.status(405).end());
-app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled && process.env.ENABLE_PAIRING==='true')connect();});
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage().then(v=>{storage=v; status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true')connect();}).catch(()=>{status='storage-error'; console.error('Encrypted storage probe failed');});}});
 
