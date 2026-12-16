@@ -7,22 +7,23 @@ const rand=()=>randomBytes(32).toString('base64url');
 const hash=s=>createHash('sha256').update(s).digest('base64url');
 const eq=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y)};
 const allowed=new Set(['https://chatgpt.com/connector_platform_oauth_redirect','https://chat.openai.com/connector_platform_oauth_redirect','https://platform.openai.com/connector_platform_oauth_redirect']);
+const validRedirect=u=>typeof u==='string'&&(allowed.has(u)||/^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]{1,200}$/.test(u));
 export function installOAuth(app,secret){
  const clients=new Map(), pending=new Map(), codes=new Map(), tokens=new Map();
  const enabled=secret.length>=24;
  const clean=()=>{for(const m of [clients,pending,codes,tokens])for(const [k,v] of m)if(v.exp<Date.now())m.delete(k)};
  const tick=setInterval(clean,60000);tick.unref();
- const metadata={issuer:origin,authorization_endpoint:origin+'/oauth/authorize',token_endpoint:origin+'/oauth/token',registration_endpoint:origin+'/oauth/register',response_types_supported:['code'],grant_types_supported:['authorization_code'],code_challenge_methods_supported:['S256'],token_endpoint_auth_methods_supported:['none','client_secret_post','client_secret_basic'],scopes_supported:[scope]};
+ const metadata={issuer:origin,authorization_response_iss_parameter_supported:true,authorization_endpoint:origin+'/oauth/authorize',token_endpoint:origin+'/oauth/token',registration_endpoint:origin+'/oauth/register',response_types_supported:['code'],grant_types_supported:['authorization_code'],code_challenge_methods_supported:['S256'],token_endpoint_auth_methods_supported:['none','client_secret_post','client_secret_basic'],scopes_supported:[scope]};
  const protectedMeta={resource,authorization_servers:[origin],scopes_supported:[scope],bearer_methods_supported:['header']};
  app.get('/.well-known/oauth-authorization-server',(q,r)=>r.json(metadata));
  app.get(['/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp'],(q,r)=>r.json(protectedMeta));
  app.post('/oauth/register',(q,r)=>{
   clean();if(!enabled||clients.size>=100)return r.status(429).json({error:'temporarily_unavailable'});
   const b=q.body||{},uris=b.redirect_uris,method=b.token_endpoint_auth_method||'client_secret_basic';
-  if(!Array.isArray(uris)||!uris.length||uris.length>3||!uris.every(u=>allowed.has(u))||!metadata.token_endpoint_auth_methods_supported.includes(method))return r.status(400).json({error:'invalid_client_metadata'});
+  if(!Array.isArray(uris)||!uris.length||uris.length>3||!uris.every(validRedirect)||!metadata.token_endpoint_auth_methods_supported.includes(method)){console.warn('DCR rejected: redirect or auth method unsupported');return r.status(400).json({error:'invalid_client_metadata'});}
   const id=rand(),cs=method==='none'?undefined:rand();
   clients.set(id,{uris,method,cs:cs?hash(cs):null,exp:Date.now()+30*86400000});
-  r.status(201).json({client_id:id,...(cs?{client_secret:cs,client_secret_expires_at:0}:{}),redirect_uris:uris,token_endpoint_auth_method:method,grant_types:['authorization_code'],response_types:['code'],scope});
+  console.log('DCR registration accepted');r.status(201).json({client_id:id,client_id_issued_at:Math.floor(Date.now()/1000),...(cs?{client_secret:cs,client_secret_expires_at:0}:{}),redirect_uris:uris,token_endpoint_auth_method:method,grant_types:['authorization_code'],response_types:['code'],scope});
  });
  const authBasic=q=>{const h=q.get('authorization')||'';return enabled&&eq(h,'Basic '+Buffer.from('owner:'+secret).toString('base64'))};
  const form=express.urlencoded({extended:false,limit:'8kb'});
@@ -37,7 +38,7 @@ export function installOAuth(app,secret){
   clean();const n=q.body?.nonce,p=pending.get(n);pending.delete(n);
   if(!enabled||!p||!eq(q.body?.password||'',secret))return r.status(403).send('Autorización rechazada. Reinicia la conexión desde ChatGPT.');
   const code=rand();codes.set(hash(code),{...p,exp:Date.now()+60000});
-  const u=new URL(p.uri);u.searchParams.set('code',code);u.searchParams.set('state',p.state);r.redirect(303,u.toString());
+  const u=new URL(p.uri);u.searchParams.set('code',code);u.searchParams.set('state',p.state);u.searchParams.set('iss',origin);r.redirect(303,u.toString());
  });
  app.post('/oauth/token',form,(q,r)=>{
   clean();const b=q.body||{};let id=b.client_id,cs=b.client_secret;const h=q.get('authorization')||'';
