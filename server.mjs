@@ -1,7 +1,7 @@
 import express from 'express';
 import { timingSafeEqual } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import { openStorage } from './storage.mjs';
+import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -14,7 +14,7 @@ app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
 const logger=pino({level:'silent'});
-let qr=null, status='disabled', sock, retry, starting=false;
+let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
 const MAX=3000;
 function authorized(req,res,next){
@@ -36,11 +36,11 @@ async function connect(){
  if(!enabled||starting)return;
  starting=true;
  try{
-  await mkdir('/tmp/wa-auth',{recursive:true,mode:0o700});
-  const {state,saveCreds}=await useMultiFileAuthState('/tmp/wa-auth');
+  if(!storage)storage=await openStorage();
+  const {state,saveCreds}=storage;
   status='connecting';
   sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:['Private MCP','Chrome','1.0']});
-  sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{})});
+  sock.ev.on('creds.update',()=>{saveCreds().catch(()=>{status='storage-error';qr=null; sock.end(new Error('Credential persistence failed'));})});
   sock.ev.on('messages.upsert',({messages:list})=>{for(const m of list)save(m)});
   sock.ev.on('messaging-history.set',({messages:list=[]})=>{for(const m of list.slice(-MAX))save(m)});
   sock.ev.on('connection.update',u=>{
@@ -52,11 +52,11 @@ async function connect(){
 }
 app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/',authorized,async(req,res)=>{
- res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>Sesión temporal; no vincular datos reales hasta configurar persistencia.</p>');
+ res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>Los mensajes recientes se mantienen en memoria; la sesión se guarda cifrada en PostgreSQL.</p>');
 });
 app.post('/mcp',authorized,async(req,res)=>{
  const server=new McpServer({name:'private-whatsapp',version:'0.1.0'});
- server.registerTool('status',{description:'Connection status and cached message count',inputSchema:{}},async()=>({content:[{type:'text',text:JSON.stringify({status,count:messages.size,persistent:false})}]}));
+ server.registerTool('status',{description:'Connection status and cached message count',inputSchema:{}},async()=>({content:[{type:'text',text:JSON.stringify({status,count:messages.size,persistent:!!storage})}]}));
  server.registerTool('search_messages',{description:'Search locally cached WhatsApp messages, read only',inputSchema:{query:z.string().min(1).max(200),limit:z.number().int().min(1).max(30).default(10)}},async({query,limit})=>({content:[{type:'text',text:JSON.stringify([...messages.values()].filter(m=>(m.text+' '+m.name+' '+m.chat).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.timestamp-a.timestamp).slice(0,limit))}]}));
  const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
  res.on('close',()=>{transport.close().catch(()=>{});server.close().catch(()=>{})});
@@ -64,5 +64,5 @@ app.post('/mcp',authorized,async(req,res)=>{
 });
 app.get('/mcp',authorized,(req,res)=>res.status(405).end());
 app.delete('/mcp',authorized,(req,res)=>res.status(405).end());
-app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening; pairing disabled until persistent storage is configured');});
- // Deliberately do not initiate WhatsApp pairing until durable encrypted storage is implemented.
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled && process.env.ENABLE_PAIRING==='true')connect();});
+
