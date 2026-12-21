@@ -32,11 +32,11 @@ test('read token cannot gain write by refresh; explicit owner approval grants bo
  try{
   const reg=await fetch(base+'/oauth/register',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({redirect_uris:[uri],token_endpoint_auth_method:'none'})});
   const {client_id}=await reg.json(),verifier='a'.repeat(43),challenge=createHash('sha256').update(verifier).digest('base64url');
-  async function grant(scope){
+  async function grant(scope,allowSend=scope.includes("send")){
    const res=await fetch(base+'/oauth/authorize?'+new URLSearchParams({client_id,redirect_uri:uri,response_type:'code',code_challenge_method:'S256',code_challenge:challenge,scope}));
    const html=await res.text();assert.equal(res.status,200);if(scope.includes('send'))assert.match(html,/enviar mensajes de texto/);
    const nonce=html.match(/name="nonce" value="([^"]+)"/)[1];
-   const approved=await form('/oauth/authorize',{nonce,password:secret});
+   const approved=await form('/oauth/authorize',{nonce,password:secret,...(allowSend?{allow_send:'yes'}:{})});
    const code=new URL(approved.headers.get('location')).searchParams.get('code');
    return {client_id,redirect_uri:uri,grant_type:'authorization_code',code,code_verifier:verifier};
   }
@@ -47,5 +47,7 @@ test('read token cannot gain write by refresh; explicit owner approval grants bo
   assert.equal((await form('/oauth/token',{client_id,grant_type:'refresh_token',refresh_token:readTokens.refresh_token,scope:'whatsapp.read whatsapp.send'})).status,400);
   const both=await (await form('/oauth/token',await grant('whatsapp.read whatsapp.send'))).json();
   assert.deepEqual(await (await fetch(base+'/scopes',{headers:{authorization:'Bearer '+both.access_token}})).json(),['whatsapp.read','whatsapp.send']);
+  const optedIn=await (await form('/oauth/token',await grant('whatsapp.read',true))).json();
+  assert.deepEqual(await (await fetch(base+'/scopes',{headers:{authorization:'Bearer '+optedIn.access_token}})).json(),['whatsapp.read','whatsapp.send']);
  }finally{await new Promise(r=>server.close(r));}
 });
