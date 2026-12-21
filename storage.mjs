@@ -20,8 +20,7 @@ export async function openStorage({pool:providedPool}={}){
  await pool.query('SELECT id FROM public.wa_mcp_state LIMIT 0');
  // Message identity is keyed, and chat, text, name and message ID are encrypted.
  // Timestamp is the only clear metadata, to support chronological pagination.
- await pool.query('CREATE TABLE IF NOT EXISTS public.wa_mcp_messages (id text PRIMARY KEY, ts bigint NOT NULL, payload bytea NOT NULL)');
- await pool.query('CREATE INDEX IF NOT EXISTS wa_mcp_messages_ts ON public.wa_mcp_messages (ts DESC, id DESC)');
+ await pool.query('SELECT id,ts,payload FROM public.wa_mcp_messages LIMIT 0');
  const messageId=id=>createHmac('sha256',key).update('message:'+id).digest('hex');
  const decodeMessage=row=>decrypt(row.payload,'message:'+row.id);
  // Reversible end-to-end probe of the archive table, without retaining test records.

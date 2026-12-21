@@ -11,7 +11,7 @@ test('encrypted archive survives a new storage instance; deduplicates and search
  const pool={query:async(sql,params=[])=>{const r=await db.query(sql,params);return {...r,rowCount:r.rows.length||r.affectedRows||0}},on(){},async connect(){return {...pool,release(){}}},async end(){}};
  process.env.STORAGE_KEY=randomBytes(32).toString('base64');
  process.env.DATABASE_URL='test-only';
- await db.exec('CREATE TABLE public.wa_mcp_state(id text PRIMARY KEY,payload bytea NOT NULL)');
+ await db.exec('CREATE TABLE public.wa_mcp_state(id text PRIMARY KEY,payload bytea NOT NULL); CREATE TABLE public.wa_mcp_messages(id text PRIMARY KEY,ts bigint NOT NULL,payload bytea NOT NULL); CREATE INDEX wa_mcp_messages_ts ON public.wa_mcp_messages(ts DESC,id DESC)');
  let storage=await openStorage({pool});
  const row={chat:'test-chat',name:'Test',text:'Synthetic secret example',timestamp:1700000000,fromMe:false,key:{remoteJid:'test-chat',id:'test-id'}};
  await storage.history.save([['test-chat:test-id',row]]);
