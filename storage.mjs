@@ -107,6 +107,15 @@ export async function openStorage({pool:providedPool}={}){
   }catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
  }
  async function reload(){const saved=await get('creds');if(saved)Object.assign(creds,saved)}
- return {claim,reload,oauth,history,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
+ const outbox={
+  async reserve(requestId,record){
+   const id='send:'+createHmac('sha256',key).update(requestId).digest('hex');
+   const r=await pool.query('INSERT INTO public.wa_mcp_state(id,payload) VALUES($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id',[id,encrypt(record,id)]);
+   return r.rowCount?{fresh:true,id}:{fresh:false,id,record:await get(id)};
+  },
+  async complete(id,record){await put(pool,id,record)}
+ };
+ return {claim,reload,oauth,history,outbox,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
 }
+
 

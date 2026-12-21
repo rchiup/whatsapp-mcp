@@ -3,7 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
-COPY server.mjs storage.mjs oauth.mjs ./
+COPY server.mjs storage.mjs oauth.mjs send.mjs ./
 ENV PORT=8787 NODE_OPTIONS=--max-old-space-size=192
 EXPOSE 8787
 CMD ["node","server.mjs"]
+
