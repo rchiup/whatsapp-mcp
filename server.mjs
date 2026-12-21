@@ -26,20 +26,51 @@ const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 const messages=new Map();
 const MAX=3000;
-const historyChats=new Set();
+const pendingMessages=new Map();
+let flushing=null,flushTimer=null;
+stats.persisted=0;stats.persistenceErrors=0;
+function scheduleFlush(delay=300){
+ if(flushTimer||stopping)return;
+ flushTimer=setTimeout(()=>{flushTimer=null;flushMessages().catch(()=>{})},delay);
+}
+async function flushMessages(){
+ if(flushing)return flushing;
+ if(!storage||!pendingMessages.size)return;
+ flushing=(async()=>{
+  try{
+   while(pendingMessages.size){
+    const batch=[...pendingMessages.entries()].slice(0,200);
+    await storage.history.save(batch);
+    for(const [id,value] of batch)if(pendingMessages.get(id)===value)pendingMessages.delete(id);
+    stats.persisted+=batch.length;
+   }
+  }catch{stats.persistenceErrors++;console.warn('Message persistence retry scheduled');scheduleFlush(5000)}
+ })();
+ try{await flushing}finally{flushing=null;}
+}
+async function hydrate(){
+ const rows=await storage.history.latest(MAX);
+ for(const {id,...m} of rows.reverse())messages.set(id,m);
+ trimCache();
+ console.log('Encrypted message cache restored',rows.length);
+}
+const historyChats=new Map();
+let historyWindow=Date.now(),historyBudget=0;
 stats.historyRequests=0;stats.historyFailures=0;
 let nextRequest=0;
 function requestEarlier(active,list){
+ if(Date.now()-historyWindow>3600000){historyWindow=Date.now();historyBudget=0;}
+ for(const [jid,when] of historyChats)if(Date.now()-when>6*3600000)historyChats.delete(jid);
  for(const m of list){
   const jid=m.key?.remoteJid,ts=Number(m.messageTimestamp);
-  if(!jid||!/@(s\.whatsapp\.net|lid|g\.us)$/.test(jid)||!ts||!messages.has(jid+':'+m.key.id)||historyChats.has(jid)||historyChats.size>=10)continue;
-  historyChats.add(jid);
-  const key={remoteJid:jid,id:m.key.id,fromMe:!!m.key.fromMe};
+  if(!jid||!/@(s\.whatsapp\.net|lid|g\.us)$/.test(jid)||!ts||!messages.has(jid+':'+m.key.id)||historyChats.has(jid)||historyBudget>=10)continue;
+  historyChats.set(jid,Date.now());historyBudget++;
+  const key={remoteJid:jid,id:m.key.id,fromMe:!!m.key.fromMe,...(m.key.participant?{participant:m.key.participant}:{})};
   const when=Math.max(Date.now()+3000,nextRequest);nextRequest=when+15000;
   setTimeout(async()=>{
    if(active!==sock||status!=='connected'){historyChats.delete(jid);return}
    stats.historyRequests++;
-   try{await active.fetchMessageHistory(50,key,ts*1000)}catch{stats.historyFailures++}
+   try{await active.fetchMessageHistory(50,key,ts*1000)}catch{stats.historyFailures++;historyChats.delete(jid)}
   },when-Date.now()).unref();
  }
 }
@@ -57,7 +88,13 @@ function save(m){
   const body=normalizeMessageContent(m.message);
   const content=body?.conversation||body?.extendedTextMessage?.text||body?.imageMessage?.caption||body?.videoMessage?.caption||body?.documentMessage?.caption;
   if(typeof content!=='string'||body?.extendedTextMessage?.contextInfo?.expiration)return;
-  messages.set(jid+':'+id,{chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:Number(m.messageTimestamp||messages.get(jid+':'+id)?.timestamp||Math.floor(Date.now()/1000)),fromMe:!!m.key.fromMe});
+  const uid=jid+':'+id,ts=Number(m.messageTimestamp||messages.get(uid)?.timestamp||Math.floor(Date.now()/1000));
+  if(!Number.isSafeInteger(ts)||ts<=0)return;
+  const record={chat:jid,name:String(m.pushName||'').slice(0,120),text:content.slice(0,4000),timestamp:ts,fromMe:!!m.key.fromMe,key:{remoteJid:jid,id,fromMe:!!m.key.fromMe,...(m.key.participant?{participant:m.key.participant}:{})}};
+  messages.set(uid,record);
+  pendingMessages.set(uid,record);
+  if(pendingMessages.size>=10000&&sock){status='storage-backpressure';try{sock.end(new Error('Message storage backlog'))}catch{}}
+  scheduleFlush();
   return trimCache();
 }
 function trimCache(){
@@ -75,16 +112,18 @@ function capture(list){
   while(messages.size>MAX)messages.delete(messages.keys().next().value);
 }
 let conflicts=0,stopping=false;
-process.once('SIGTERM',()=>{
+process.once('SIGTERM',async()=>{
  stopping=true;clearTimeout(retry);
  try{sock?.end(new Error('Instance retiring'))}catch{}
- setTimeout(()=>process.exit(0),1500);
+ clearTimeout(flushTimer);const deadline=setTimeout(()=>process.exit(0),12000);
+ await flushMessages();if(pendingMessages.size)await flushMessages();clearTimeout(deadline);process.exit(0);
 });
 async function connect(){
  if(!enabled||starting||stopping)return;
  starting=true;
  try{
-  if(!storage)storage=await openStorage();
+  if(!storage){storage=await openStorage();await hydrate()}
+  if(pendingMessages.size){await flushMessages();if(pendingMessages.size>=10000)throw Error('Storage backlog');}
   const started=Date.now();
   if(!await storage.claim()){
    status='standby';retry=setTimeout(connect,15000);return;
@@ -93,7 +132,7 @@ async function connect(){
   if(stopping||Date.now()-started>30000)throw Error('Lease expired');
   const {state,saveCreds}=storage;
   status='connecting';
-  sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
+  sock=makeWASocket({auth:state,logger,printQRInTerminal:false,syncFullHistory:true,markOnlineOnConnect:false,browser:Browsers.macOS('Desktop'),connectTimeoutMs:60000});
   const active=sock;
   let validUntil=started+65000,renewing=false;
   const watchdog=setInterval(async()=>{
@@ -111,14 +150,22 @@ async function connect(){
   active.ev.on('connection.update',u=>{if(active===sock&&u.receivedPendingNotifications)stats.pendingDone=true});
   active.ev.on('messaging-history.set',()=>{stats.historyBatches++});
   sock.ev.on('creds.update',()=>{if(active!==sock||stopping||Date.now()>=validUntil)return;saveCreds().catch(()=>{status='storage-error';qr=null; active.end(new Error('Credential persistence failed'));})});
-  sock.ev.on('messages.upsert',({messages:list,type})=>{capture(list);if(type==='notify')requestEarlier(active,list)});
-  sock.ev.on('messaging-history.set',({messages:list=[]})=>{capture(list.slice().sort((a,b)=>Number(a.messageTimestamp)-Number(b.messageTimestamp)).slice(-MAX))});
-  sock.ev.on('messages.update',updates=>capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key}))));
+  sock.ev.on('messages.upsert',({messages:list,type})=>{if(active!==sock||stopping)return;capture(list);if(type==='notify')requestEarlier(active,list)});
+  sock.ev.on('messaging-history.set',({messages:list=[]})=>{
+   if(active!==sock||stopping)return;
+   capture(list);
+  });
+  sock.ev.on('messages.update',updates=>{if(active===sock&&!stopping)capture(updates.filter(x=>x.update?.message).map(x=>({...x.update,key:x.key})))});
   sock.ev.on('connection.update',u=>{
    if(active!==sock||stopping)return;
    if(u.qr){qr=u.qr;status='pairing';console.log('Pairing QR available')}
    if(u.connection==='open'){
-    qr=null;status='connected';console.log('WhatsApp connected')}
+    qr=null;status='connected';console.log('WhatsApp connected');
+    // Request older history using the oldest available anchor per recent chat.
+    const anchors=new Map();
+    for(const m of [...messages.values()].sort((a,b)=>a.timestamp-b.timestamp))if(m.key&&!anchors.has(m.chat))anchors.set(m.chat,{key:m.key,messageTimestamp:m.timestamp});
+    requestEarlier(active,[...anchors.values()].reverse());
+   }
    if(u.connection==='close'){qr=null;status='disconnected';const code=u.lastDisconnect?.error?.output?.statusCode;console.log('WhatsApp disconnect code:',Number.isInteger(code)?code:'unknown');status='disconnected'+(Number.isInteger(code)?' ('+code+')':'');clearTimeout(retry);sock=null;
     if(code===440){
      // A competing instance already owns this session. Let the rollout drain.
@@ -130,7 +177,7 @@ async function connect(){
 }
 app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/',authorized,async(req,res)=>{
- res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>Los mensajes recientes se mantienen en memoria; la sesión se guarda cifrada en PostgreSQL.</p>');
+ res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>La sesión y los mensajes capturados se guardan cifrados en PostgreSQL.</p>');
 });
 app.post('/mcp',(req,res,next)=>{
  if(!req.get('authorization'))return next();
@@ -148,12 +195,14 @@ app.post('/mcp',(req,res,next)=>{
    return {isError:true,content:[{type:'text',text:'Conecta WhatsApp para autorizar la lectura.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="https://rchiup-whatsapp-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="whatsapp.read", error="invalid_token", error_description="Sign in to read WhatsApp"']}};
   }
   const result=value=>({content:[{type:'text',text:JSON.stringify(value)}]});
-  if(params.name==='status')return result({status,count:messages.size,received,accepted,missingBody,...stats,buffering:sock?.ev.isBuffering?.(),persistent:!!storage});
+  if(params.name==='status')return result({status,count:storage?await storage.history.count():0,cached:messages.size,pending:pendingMessages.size,received,accepted,missingBody,...stats,buffering:sock?.ev.isBuffering?.(),persistent:!!storage});
   if(params.name!=='search_messages')throw new Error('Unknown tool');
   const parsed=z.object({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(30).default(10)}).strict().safeParse(params.arguments??{});
   if(!parsed.success)return {isError:true,content:[{type:'text',text:'Invalid search parameters'}]};
   const {query,limit}=parsed.data;
-  return result([...messages.values()].filter(m=>(m.text+' '+m.name+' '+m.chat).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.timestamp-a.timestamp).slice(0,limit));
+  if(!storage)return {isError:true,content:[{type:'text',text:'Message storage temporarily unavailable'}]};
+  await flushMessages();
+  return result(await storage.history.search(query,limit));
  });
  const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
  res.on('close',()=>{transport.close().catch(()=>{});server.close().catch(()=>{})});
@@ -161,5 +210,6 @@ app.post('/mcp',(req,res,next)=>{
 });
 app.get('/mcp',mcpAuth,(req,res)=>res.status(405).end());
 app.delete('/mcp',mcpAuth,(req,res)=>res.status(405).end());
-app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage().then(v=>{storage=v; status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true'){status='waiting-for-handoff';retry=setTimeout(connect,45000);}}).catch(e=>{status='storage-error'; console.error('Encrypted storage probe failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'') ? e.code : 'storage-init-error');});}});
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage().then(async v=>{storage=v;await hydrate(); status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true'){status='waiting-for-handoff';retry=setTimeout(connect,45000);}}).catch(e=>{status='storage-error'; console.error('Encrypted storage probe failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'') ? e.code : 'storage-init-error');});}});
+
 

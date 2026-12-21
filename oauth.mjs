@@ -3,6 +3,7 @@ import express from 'express';
 const origin='https://rchiup-whatsapp-mcp.onrender.com';
 const resource=origin+'/mcp';
 const scope='whatsapp.read';
+const validScope=s=>!s||(typeof s==='string'&&s.trim()===scope);
 const rand=()=>randomBytes(32).toString('base64url');
 const hash=s=>createHash('sha256').update(s).digest('base64url');
 const eq=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y)};
@@ -14,7 +15,7 @@ export function installOAuth(app,secret,getStore){
  const token=()=>rand();
  const kindOf=k=>k==='access'?'token':k;
  const idOf=(kind,t)=>typeof t==='string'&&/^[A-Za-z0-9_-]{43}$/.test(t)?(['client','pending'].includes(kind)?t:hash(t)):null;
- const ttl={client:30*day,pending:5*minute,code:minute,access:60*minute,refresh:30*day};
+ const ttl={client:180*day,pending:10*minute,code:5*minute,access:60*minute,refresh:30*day};
  const read=async(kind,t,take=false)=>{const id=idOf(kind,t);if(!id)return null;const db=getStore();const v=await (take?db.take(kindOf(kind),id):db.get(kindOf(kind),id));return v?.owner===owner?v:null};
  const write=async(kind,t,v)=>{const id=idOf(kind,t);if(!id)throw Error('Invalid token');if(!await getStore().save(kindOf(kind),id,{...v,owner,exp:Date.now()+ttl[kind]})){const err=new Error('Capacity');err.code='CAPACITY';throw err}};
  const route=fn=>(q,r,next)=>{if(!enabled||!getStore())return r.status(503).json({error:'temporarily_unavailable'});Promise.resolve(fn(q,r,next)).catch(err=>{if(err?.code==='CAPACITY'&&!r.headersSent)return r.status(429).json({error:'temporarily_unavailable'});console.warn('OAuth storage or request error');if(!r.headersSent)r.status(503).json({error:'temporarily_unavailable'});else r.end()})};
@@ -38,7 +39,7 @@ export function installOAuth(app,secret,getStore){
   if(Date.now()-requestWindow>5*minute){requestWindow=Date.now();requests=0}
   if(++requests>200)return r.status(429).send('Too many requests');
   const b=q.query,c=await read('client',b.client_id);
-  if(!c||!validRedirect(b.redirect_uri)||!c.uris.includes(b.redirect_uri)||b.response_type!=='code'||b.code_challenge_method!=='S256'||typeof b.code_challenge!=='string'||! /^[A-Za-z0-9_-]{43}$/.test(b.code_challenge)||(b.resource&&b.resource!==resource)||(b.scope&&b.scope!==scope)||typeof b.state!=='string'||!b.state||b.state.length>2048)return r.status(400).send('Invalid authorization request');
+  if(!c||!validRedirect(b.redirect_uri)||!c.uris.includes(b.redirect_uri)||b.response_type!=='code'||b.code_challenge_method!=='S256'||typeof b.code_challenge!=='string'||! /^[A-Za-z0-9_-]{43}$/.test(b.code_challenge)||(b.resource&&b.resource!==resource)||!validScope(b.scope)||(b.state!==undefined&&(typeof b.state!=='string'||b.state.length>2048)))return r.status(400).send('Invalid authorization request');
   const nonce=token(5*minute);await write('pending',nonce,{client:b.client_id,uri:b.redirect_uri,challenge:b.code_challenge,state:b.state});
   console.log('OAuth consent form served');
   r.set('Referrer-Policy','no-referrer').set('Content-Security-Policy',"default-src 'none'; form-action 'self' "+b.redirect_uri+"; frame-ancestors 'none'").type('html').send('<meta charset="utf-8"><title>Autorizar WhatsApp</title><h1>Autorizar acceso de lectura a WhatsApp</h1><p>ChatGPT podrá consultar tus mensajes recientes. No podrá enviar mensajes.</p><form method="POST" action="/oauth/authorize"><input type="hidden" name="nonce" value="'+nonce+'"><label>Contraseña privada <input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar</button></form>');
@@ -50,14 +51,14 @@ export function installOAuth(app,secret,getStore){
   if(!p||typeof q.body?.password!=='string'||!eq(q.body.password,secret)){failedPasswords++;return r.status(403).send('Autorización rechazada. Reinicia la conexión desde ChatGPT.')}
   failedPasswords=0;
   const code=token(minute);await write('code',code,p);
-  const u=new URL(p.uri);u.searchParams.set('code',code);u.searchParams.set('state',p.state);u.searchParams.set('iss',origin);console.log('OAuth consent granted');r.set('Referrer-Policy','no-referrer').redirect(303,u.toString());
+  const u=new URL(p.uri);u.searchParams.set('code',code);if(p.state!==undefined)u.searchParams.set('state',p.state);u.searchParams.set('iss',origin);console.log('OAuth consent granted');r.set('Referrer-Policy','no-referrer').redirect(303,u.toString());
  }));
  app.post('/oauth/token',form,route(async(q,r)=>{
   const b=q.body||{};let id=b.client_id,cs=b.client_secret;const h=q.get('authorization')||'';
   if(h.startsWith('Basic ')){try{const raw=Buffer.from(h.slice(6),'base64').toString();const i=raw.indexOf(':');if(i<0)throw Error();id=decodeURIComponent(raw.slice(0,i));cs=decodeURIComponent(raw.slice(i+1))}catch{return r.status(401).json({error:'invalid_client'})}}
   const c=await read('client',id);
   if(!c||(c.method==='client_secret_basic'&&!h.startsWith('Basic '))||(c.method==='client_secret_post'&&h.startsWith('Basic '))||(c.method!=='none'&&(typeof cs!=='string'||!eq(hash(cs),c.cs))))return r.status(401).json({error:'invalid_client'});
-  if(b.resource&&b.resource!==resource||b.scope&&b.scope!==scope)return r.status(400).json({error:'invalid_grant'});
+  if(b.resource&&b.resource!==resource||!validScope(b.scope))return r.status(400).json({error:'invalid_grant'});
   if(b.grant_type==='authorization_code'){
    if(typeof b.code!=='string'||typeof b.code_verifier!=='string'||! /^[A-Za-z0-9._~-]{43,128}$/.test(b.code_verifier))return r.status(400).json({error:'invalid_grant'});
    const v=await read('code',b.code);
@@ -76,3 +77,4 @@ export function installOAuth(app,secret,getStore){
   r.set('WWW-Authenticate','Bearer resource_metadata="'+origin+'/.well-known/oauth-protected-resource/mcp", scope="'+scope+'"');return r.status(401).json({error:'invalid_token'});
  };
 }
+
