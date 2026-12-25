@@ -47,6 +47,23 @@ export async function openStorage({pool:providedPool}={}){
    const r=await pool.query('SELECT id,payload FROM public.wa_mcp_messages ORDER BY ts DESC,id DESC LIMIT $1',[limit]);
    return r.rows.map(decodeMessage);
   },
+  // Bootstrap contact names from the existing encrypted archive, newest first.
+  async contactSeeds(){
+   let cursor=null,scanned=0;const seen=new Map();
+   while(scanned<50000){
+    const sql=cursor?'SELECT id,ts,payload FROM public.wa_mcp_messages WHERE (ts,id)<($1,$2) ORDER BY ts DESC,id DESC LIMIT 250':'SELECT id,ts,payload FROM public.wa_mcp_messages ORDER BY ts DESC,id DESC LIMIT 250';
+    const r=await pool.query(sql,cursor||[]);
+    for(const row of r.rows){
+     const m=decodeMessage(row);scanned++;
+     if(m.fromMe||!m.name)continue;
+     const id=/@(lid|s\.whatsapp\.net)$/.test(m.chat)?m.chat:m.key?.participant;
+     if(id&&!seen.has(id))seen.set(id,{chat:m.chat,key:m.key,name:m.name,fromMe:false});
+    }
+    if(r.rows.length<250)break;
+    const last=r.rows.at(-1);cursor=[last.ts,last.id];
+   }
+   return [...seen.values()];
+  },
   async count(){return Number((await pool.query('SELECT count(*) AS n FROM public.wa_mcp_messages')).rows[0].n)},
   async search(query,limit){
    let cursor=null,out=[],scanned=0;
@@ -115,7 +132,8 @@ export async function openStorage({pool:providedPool}={}){
   },
   async complete(id,record){await put(pool,id,record)}
  };
- return {claim,reload,oauth,history,outbox,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
+ const contacts={load:()=>get('contacts:v1'),save:value=>put(pool,'contacts:v1',value)};
+ return {claim,reload,oauth,history,outbox,contacts,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
 }
 
 
