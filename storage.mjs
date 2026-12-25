@@ -1,9 +1,10 @@
 import pg from 'pg';
+import {createBusinessStore} from './business.mjs';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import { initAuthCreds, BufferJSON, proto } from '@whiskeysockets/baileys';
 
 const instance=randomBytes(24).toString('hex');
-export async function openStorage({pool:providedPool}={}){
+export async function openStorage({pool:providedPool,businessMode=false,instanceOrigin}={}){
  const key=Buffer.from(process.env.STORAGE_KEY||'','base64');
  if(key.length!==32||!process.env.DATABASE_URL)throw new Error('Storage configuration missing');
  const pool=providedPool||new pg.Pool({connectionString:process.env.DATABASE_URL,max:2,connectionTimeoutMillis:10000});
@@ -21,6 +22,23 @@ export async function openStorage({pool:providedPool}={}){
  // Message identity is keyed, and chat, text, name and message ID are encrypted.
  // Timestamp is the only clear metadata, to support chronological pagination.
  await pool.query('SELECT id,ts,payload FROM public.wa_mcp_messages LIMIT 0');
+ if(businessMode){
+  if(!instanceOrigin)throw Error('Business origin missing');
+  const c=await pool.connect();
+  try{
+   await c.query('BEGIN');
+   await c.query("SELECT pg_advisory_xact_lock(hashtext('wa-business-instance'))");
+   const row=(await c.query('SELECT origin FROM public.wa_business_instance WHERE id=1')).rows[0];
+   if(row&&row.origin!==instanceOrigin)throw Error('Database belongs to a different business instance');
+   if(!row){
+    const existing=(await c.query('SELECT EXISTS(SELECT 1 FROM public.wa_mcp_state) OR EXISTS(SELECT 1 FROM public.wa_mcp_messages) AS occupied')).rows[0];
+    if(existing?.occupied)throw Error('Business mode requires a fresh isolated database');
+    await c.query('INSERT INTO public.wa_business_instance(id,origin) VALUES(1,$1)',[instanceOrigin]);
+   }
+   await c.query('COMMIT');
+  }catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
+ }
+
  const messageId=id=>createHmac('sha256',key).update('message:'+id).digest('hex');
  const decodeMessage=row=>decrypt(row.payload,'message:'+row.id);
  // Reversible end-to-end probe of the archive table, without retaining test records.
@@ -132,8 +150,11 @@ export async function openStorage({pool:providedPool}={}){
   },
   async complete(id,record){await put(pool,id,record)}
  };
+ const business=businessMode?createBusinessStore({pool,key,encrypt,decrypt}):null;
+ if(businessMode)await pool.query('SELECT id,ts,status,payload FROM public.wa_business_inbox LIMIT 0');
  const contacts={load:()=>get('contacts:v1'),save:value=>put(pool,'contacts:v1',value)};
- return {claim,reload,oauth,history,outbox,contacts,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
+ return {claim,reload,oauth,history,outbox,contacts,business,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
 }
+
 
 
