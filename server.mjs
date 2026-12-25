@@ -3,6 +3,10 @@ import { installOAuth, publicOrigin, defaultOrigin } from './oauth.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { openStorage } from './storage.mjs';
 import { businessEvent, createBusinessReply } from './business.mjs';
+import { installWebhook, createCloudClient } from './cloud.mjs';
+import { createAgent } from './agent.mjs';
+import { createWorker, createNotifier } from './worker.mjs';
+import { installPanel } from './panel.mjs';
 import { createSender } from './send.mjs';
 import { ContactBook, jid } from './contacts.mjs';
 import makeWASocket, { DisconnectReason, Browsers, normalizeMessageContent } from '@whiskeysockets/baileys';
@@ -14,7 +18,6 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 const app=express();
 app.disable('x-powered-by');
-app.use(express.json({limit:'64kb'}));
 app.use((req,res,next)=>{res.set('Cache-Control','no-store');next()});
 const secret=process.env.OWNER_PASSWORD || '';
 const enabled=secret.length>=24;
@@ -22,6 +25,18 @@ const businessMode=process.env.BUSINESS_MODE==='true';
 const replyMode=process.env.BUSINESS_REPLY_MODE||'draft';
 const origin=publicOrigin();
 if(businessMode&&(origin===defaultOrigin||!enabled||!['draft','send'].includes(replyMode)))throw Error('Business mode requires a unique PUBLIC_ORIGIN, strong OWNER_PASSWORD and valid BUSINESS_REPLY_MODE');
+// cloud = official WhatsApp Business Platform; web = linked device (Baileys), for tests and personal use.
+const channel=process.env.WHATSAPP_CHANNEL||'web';
+if(!['web','cloud'].includes(channel))throw Error('WHATSAPP_CHANNEL must be web or cloud');
+const cloudEnv={token:process.env.WA_ACCESS_TOKEN,phoneNumberId:process.env.WA_PHONE_NUMBER_ID,appSecret:process.env.WA_APP_SECRET,verifyToken:process.env.WA_VERIFY_TOKEN};
+if(channel==='cloud'){
+ const missing=Object.entries({WA_ACCESS_TOKEN:cloudEnv.token,WA_PHONE_NUMBER_ID:cloudEnv.phoneNumberId,WA_APP_SECRET:cloudEnv.appSecret,WA_VERIFY_TOKEN:cloudEnv.verifyToken}).filter(([,v])=>!v).map(([k])=>k);
+ if(!businessMode)throw Error('WHATSAPP_CHANNEL=cloud requires BUSINESS_MODE=true');
+ if(missing.length)throw Error('Missing settings: '+missing.join(', '));
+ // Registered before the JSON parser: the signature covers the raw body.
+ installWebhook(app,{...cloudEnv,getInbox:()=>storage?.business,onIncoming:id=>worker?.schedule(id)});
+}
+app.use(express.json({limit:'64kb'}));
 const mcpAuth=installOAuth(app,secret,()=>storage?.oauth,{origin,businessMode});
 const stats={frames:0,decryptErrors:0,handlerErrors:0,flushes:0,offline:0,pendingDone:false,historyBatches:0,errors:0,queueErrors:0,parseErrors:0};
 const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
@@ -33,8 +48,22 @@ const logger=pino({level:'warn',base:null,hooks:{logMethod(args,method,level){
 let qr=null, status='disabled', sock, retry, starting=false, storage=null;
 let sendLeaseUntil=0;
 const sendText=createSender({getSocket:()=>status==='connected'&&!stopping&&Date.now()<sendLeaseUntil?sock:null,getOutbox:()=>storage?.outbox});
-const replyBusiness=createBusinessReply({getSocket:()=>status==='connected'&&businessCaptureHealthy&&!stopping&&Date.now()<sendLeaseUntil?sock:null,getInbox:()=>storage?.business,mode:replyMode});
 let businessCapture=Promise.resolve(),businessCaptureHealthy=true;
+const cloud=channel==='cloud'?createCloudClient({...cloudEnv,version:process.env.WA_GRAPH_VERSION||undefined,baseUrl:process.env.WA_GRAPH_URL||undefined}):null;
+const businessSocket=()=>stopping?null:cloud?(storage?cloud:null):status==='connected'&&businessCaptureHealthy&&Date.now()<sendLeaseUntil?sock:null;
+const sending={getSocket:businessSocket,getInbox:()=>storage?.business,...(cloud?{perMinute:60,exclusive:false}:{})};
+const replyBusiness=createBusinessReply({...sending,mode:replyMode});
+// The owner may answer from the panel in either mode: pressing Send is the approval.
+const replyOwner=createBusinessReply({...sending,mode:'send',owner:true});
+const decide=businessMode&&process.env.ANTHROPIC_API_KEY?createAgent({apiKey:process.env.ANTHROPIC_API_KEY,model:process.env.AGENT_MODEL||undefined}):null;
+const worker=decide?createWorker({getInbox:()=>storage?.business,getProfile:()=>storage.profile.load(),decide,reply:replyBusiness,mode:replyMode,healthy:()=>!!businessSocket(),notify:createNotifier({url:process.env.NOTIFY_WEBHOOK_URL,panel:origin+'/panel'})}):null;
+const retentionDays=Number(process.env.RETENTION_DAYS||0);
+if(!Number.isInteger(retentionDays)||retentionDays<0)throw Error('RETENTION_DAYS must be a whole number of days');
+function startBusinessJobs(){
+ const every=(ms,fn)=>{const go=()=>fn().catch(()=>console.warn('Background job failed'));go();setInterval(go,ms).unref()};
+ if(worker)every(30000,()=>worker.sweep());
+ if(retentionDays)every(6*3600000,()=>storage.business.purge(retentionDays));
+}
 const contacts=new ContactBook();
 let savedContactRevision=0,contactFlush=null,contactTimer=null;
 stats.contactPersistenceErrors=0;
@@ -210,7 +239,7 @@ async function connect(){
    if(businessMode){
     if(type==='notify')for(const m of list){
      const event=businessEvent(m);
-     if(event)businessCapture=businessCapture.then(()=>storage.business.capture(event)).catch(()=>{stats.persistenceErrors++;businessCaptureHealthy=false;console.warn('Business inbox capture failed; replies disabled until restart and manual review');});
+     if(event)businessCapture=businessCapture.then(async()=>{const id=await storage.business.capture(event);if(!event.fromMe)worker?.schedule(id)}).catch(()=>{stats.persistenceErrors++;businessCaptureHealthy=false;console.warn('Business inbox capture failed; replies disabled until restart and manual review');});
     }
     return;
    }
@@ -254,13 +283,14 @@ async function connect(){
 }
 app.get('/health',(req,res)=>res.json({ok:true}));
 app.get('/',authorized,async(req,res)=>{
- res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(businessMode?'<p>Modo negocio · '+replyMode+'</p>':'')+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>La sesión y los mensajes capturados se guardan cifrados en PostgreSQL.</p>');
+ res.type('html').send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>WhatsApp privado</title><h1>WhatsApp MCP</h1><p>Estado: '+status+'</p>'+(businessMode?'<p>Modo negocio · '+replyMode+' · <a href="/panel">Abrir panel</a></p>':'')+(qr?'<img alt="QR" src="'+await QRCode.toDataURL(qr)+'"><p>WhatsApp → Dispositivos vinculados → Vincular dispositivo.</p>':'')+'<p>La sesión y los mensajes capturados se guardan cifrados en PostgreSQL.</p>');
 });
+if(businessMode)installPanel(app,{authorized,mode:replyMode,channel,decide,getStorage:()=>storage,getStatus:()=>status,reply:replyOwner,onResume:id=>worker?.schedule(id,0)});
 app.post('/mcp',(req,res,next)=>{
  if(!req.get('authorization'))return next();
  return mcpAuth(req,res,()=>{res.locals.granted=true;next()});
 },async(req,res)=>{
- const server=new Server({name:'private-whatsapp',version:'0.1.1'},{capabilities:{tools:{}}});
+ const server=new Server({name:'private-whatsapp',version:'0.2.0'},{capabilities:{tools:{}}});
  const securitySchemes=[{type:'oauth2',scopes:['whatsapp.read']}];
  const policy={securitySchemes,_meta:{securitySchemes},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
  const writeSchemes=[{type:'oauth2',scopes:['whatsapp.read','whatsapp.send']}];
@@ -345,8 +375,19 @@ app.post('/mcp',(req,res,next)=>{
 });
 app.get('/mcp',mcpAuth,(req,res)=>res.status(405).end());
 app.delete('/mcp',mcpAuth,(req,res)=>res.status(405).end());
-app.listen(Number(process.env.PORT||8787),'0.0.0.0',()=>{console.log('MCP listening'); if(enabled){openStorage({businessMode,instanceOrigin:origin}).then(async v=>{storage=v;await hydrate(); status='storage-ready'; console.log('Encrypted storage probe passed'); if(process.env.ENABLE_PAIRING==='true'){status='waiting-for-handoff';retry=setTimeout(connect,45000);}}).catch(e=>{status='storage-error'; console.error('Encrypted storage probe failed:', /^[A-Z0-9_]{1,40}$/.test(e?.code||'') ? e.code : 'storage-init-error');});}});
-
-
-
-
+app.listen(Number(process.env.PORT||8787),'0.0.0.0',async()=>{
+ console.log('MCP listening');
+ if(!enabled)return;
+ try{
+  storage=await openStorage({businessMode,instanceOrigin:origin});await hydrate();
+  status='storage-ready';console.log('Encrypted storage probe passed');
+  if(businessMode)startBusinessJobs();
+  if(cloud){status='connected';console.log('WhatsApp Cloud API channel ready');}
+  else if(process.env.ENABLE_PAIRING==='true'){status='waiting-for-handoff';retry=setTimeout(connect,45000);}
+ }catch(e){
+  status='storage-error';
+  console.error('Encrypted storage probe failed:',/^[A-Z0-9_]{1,40}$/.test(e?.code||'')?e.code:'storage-init-error');
+  // Let the host restart a business instance instead of leaving it up but deaf.
+  if(businessMode)process.exit(1);
+ }
+});

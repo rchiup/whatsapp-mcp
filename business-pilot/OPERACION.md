@@ -1,6 +1,9 @@
 # Piloto comercial: WhatsApp MCP para negocios
 Fecha de preparación: 25-12-2026.
 
+> Este documento describe el piloto con tareas programadas de ChatGPT y conexión por QR.
+> Para el agente que responde al recibir el mensaje por la API oficial, usa [INSTALAR.md](../INSTALAR.md).
+
 ## Qué vendemos
 Conexión administrada de un número comercial de WhatsApp a la IA que el cliente ya paga.
 No es un chatbot con una API de IA propia. El MVP incluye instalación, configuración de
@@ -70,8 +73,7 @@ El cliente aporta su suscripción de IA. Acordar instalación, soporte e infraes
   debe operarse explícitamente; el ejemplo siguiente borra filas de más de 30 días
   de la base exclusiva del negocio; acordar retención con el cliente antes de ejecutarlo.
   `DELETE FROM public.wa_business_inbox WHERE ts < extract(epoch FROM now())::bigint - 2592000;`
-- La cola es para prueba con bajo volumen; no hay panel comercial, monitoreo proactivo,
-  persistencia de borradores, facturación, pruebas reales de WhatsApp ni alta multiusuario.
+- La cola es para prueba con bajo volumen; no hay monitoreo proactivo, facturación, pruebas reales de WhatsApp ni alta multiusuario.
 
 ## Criterios de aceptación antes de cobrar
 - Número/DB separados, QR autenticado, credenciales no compartidas.

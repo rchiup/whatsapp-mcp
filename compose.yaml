@@ -1,0 +1,42 @@
+# One customer per folder: own database, keys and WhatsApp number.
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agente
+      POSTGRES_DB: agente
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Ejecuta primero el instalador}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U agente -d agente]
+      interval: 5s
+      retries: 20
+  migrate:
+    build: .
+    command: [node, migrate.mjs]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+    depends_on:
+      db: {condition: service_healthy}
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      start_period: 20s
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: [caddy, reverse-proxy, --from, "${DOMAIN}", --to, "app:8787"]
+    ports: ["80:80", "443:443"]
+    volumes: [caddy:/data]
+    depends_on:
+      app: {condition: service_healthy}
+volumes:
+  db:
+  caddy:

@@ -153,7 +153,8 @@ export async function openStorage({pool:providedPool,businessMode=false,instance
  const business=businessMode?createBusinessStore({pool,key,encrypt,decrypt}):null;
  if(businessMode)await pool.query('SELECT id,ts,status,payload FROM public.wa_business_inbox LIMIT 0');
  const contacts={load:()=>get('contacts:v1'),save:value=>put(pool,'contacts:v1',value)};
- return {claim,reload,oauth,history,outbox,contacts,business,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
+ const profile={load:()=>get('business:profile'),save:value=>put(pool,'business:profile',value)};
+ return {claim,reload,oauth,profile,history,outbox,contacts,business,state:{creds,keys:{async get(type,ids){const out={};for(const id of ids){let v=await get('key:'+type+':'+id);if(v&&type==='app-state-sync-key')v=proto.Message.AppStateSyncKeyData.fromObject(v);out[id]=v;}return out;},async set(data){const c=await pool.connect();try{await c.query('BEGIN');for(const [type,entries] of Object.entries(data))for(const [id,value] of Object.entries(entries))await put(c,'key:'+type+':'+id,value);await c.query('COMMIT');}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}}},saveCreds:()=>put(pool,'creds',creds),close:()=>pool.end()};
 }
 
 
